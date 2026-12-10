@@ -4,7 +4,7 @@ from typing import Annotated
 import joblib
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from models.database import Usuario
 from security.autenticacao import validar_token
@@ -21,6 +21,8 @@ modelo = joblib.load(caminho_modelo)
 
 
 class EntradaClassificacao(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     texto: str = Field(min_length=1, max_length=5000)
 
 

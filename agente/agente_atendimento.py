@@ -4,20 +4,40 @@ import os
 import requests
 
 from getpass import getpass
-from agents import Agent, Runner, function_tool, ModelSettings
+from pathlib import Path
+
+from agents import (
+    Agent,
+    Runner,
+    SQLiteSession,
+    function_tool,
+    ModelSettings,
+)
 from pydantic import BaseModel, Field
 
 URL_API = "http://127.0.0.1:8000"
 
+# Arquivo de memória persistente do agente (SQLiteSession).
+# Fica ao lado deste script, independente do diretório de execução.
+CAMINHO_MEMORIA = Path(__file__).resolve().parent / "memoria_agente.db"
+
 token_jwt = None
 
 
-# Modelo Pydantic para entrada da ferramenta
+# Modelo Pydantic para entrada da ferramenta de classificação
 class EntradaClassificacao(BaseModel):
     texto: str = Field(
         min_length=1,
         max_length=5000,
         description="Mensagem do cliente para classificação"
+    )
+
+
+# Modelo Pydantic para entrada da ferramenta de busca de prediction
+class EntradaBuscaPredicao(BaseModel):
+    prediction_id: int = Field(
+        ge=1,
+        description="Identificador da prediction a ser consultada"
     )
 
 
@@ -66,6 +86,36 @@ def classificar_intencao(entrada: EntradaClassificacao) -> str:
     return resposta.text
 
 
+# Ferramenta de busca de prediction com Pydantic
+@function_tool
+def buscar_predicao(entrada: EntradaBuscaPredicao) -> str:
+    """Consulta uma prediction já registrada pelo identificador,
+    utilizando a API FastAPI. Só retorna predictions do próprio
+    usuário autenticado."""
+
+    resposta = requests.get(
+        f"{URL_API}/predictions/{entrada.prediction_id}",
+        headers={
+            "Authorization": f"Bearer {token_jwt}"
+        },
+        timeout=10
+    )
+
+    if resposta.status_code == 404:
+        return "Prediction não encontrada para o usuário autenticado."
+
+    resposta.raise_for_status()
+
+    resultado = resposta.json()
+
+    print("\n[Resultado da API de predição]")
+    print(f"ID: {resultado['id']}")
+    print(f"Texto: {resultado['texto']}")
+    print(f"Intenção: {resultado['intencao']}")
+
+    return resposta.text
+
+
 # Agente com comportamento padrão
 agente = Agent(
     name="Agente de Atendimento",
@@ -74,6 +124,10 @@ agente = Agent(
 
     Utilize a ferramenta classificar_intencao para
     analisar cada nova mensagem do cliente.
+
+    Utilize a ferramenta buscar_predicao quando o
+    cliente mencionar o identificador de uma predição
+    anterior e quiser consultá-la.
 
     As possíveis intenções são:
 
@@ -94,7 +148,7 @@ agente = Agent(
     Não invente informações sobre a empresa e não
     afirme ter realizado operações que não executou.
     """,
-    tools=[classificar_intencao]
+    tools=[classificar_intencao, buscar_predicao]
 )
 
 
@@ -127,35 +181,56 @@ async def main():
     print("\nAutenticação JWT realizada com sucesso!")
     print("\n=== Agente de Atendimento - TP5 ===")
 
+    # Sessão com memória persistente em arquivo .db.
+    # O histórico sobrevive entre execuções: ao rodar o script uma
+    # segunda vez, as mensagens da primeira execução continuam aqui.
+    sessao = SQLiteSession("atendimento-cliente", str(CAMINHO_MEMORIA))
+
+    itens_anteriores = await sessao.get_items()
+
+    print(f"\nArquivo de memória: {CAMINHO_MEMORIA}")
+    print(
+        "Itens já armazenados na memória persistente: "
+        f"{len(itens_anteriores)}"
+    )
+
+    if itens_anteriores:
+        print(
+            "(Execução anterior encontrada — o agente continua a "
+            "mesma conversa, não começa do zero.)"
+        )
+    else:
+        print("(Memória vazia — esta parece ser a primeira execução.)")
+
     mensagens = [
         "I would like to cancel my subscription.",
         "Will I receive a refund after cancellation?",
         "How can I contact technical support?"
     ]
 
-    # Cenário 1: comportamento padrão
-    print("\n=== CENÁRIO 1 - COMPORTAMENTO PADRÃO ===")
-
-    historico = []
+    # Cenário 1: comportamento padrão com memória persistente
+    print("\n=== CENÁRIO 1 - COMPORTAMENTO PADRÃO (MEMÓRIA PERSISTENTE) ===")
 
     for turno, mensagem in enumerate(mensagens, start=1):
 
         print(f"\n--- Turno {turno} ---")
         print(f"Cliente: {mensagem}")
 
-        historico.append({
-            "role": "user",
-            "content": mensagem
-        })
-
+        # A SQLiteSession carrega e grava o histórico automaticamente;
+        # basta passar a nova mensagem, não a lista acumulada.
         resultado = await Runner.run(
             agente,
-            input=historico
+            input=mensagem,
+            session=sessao
         )
 
         print(f"\nAgente: {resultado.final_output}")
 
-        historico = resultado.to_input_list()
+    itens_finais = await sessao.get_items()
+    print(
+        "\nItens na memória persistente ao final desta execução: "
+        f"{len(itens_finais)}"
+    )
 
     # Cenário 2: stop_on_first_tool
     print("\n=== CENÁRIO 2 - STOP_ON_FIRST_TOOL ===")
